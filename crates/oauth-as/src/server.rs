@@ -15,7 +15,7 @@ use crate::authorization::{
     AuthorizationErrorRedirect, AuthorizationRequest, AuthorizationResponse, CodeChallengeMethod,
     ValidatedAuthorizationRequest,
 };
-use crate::client::{Client, ClientAuth, ClientId};
+use crate::client::{Client, ClientId};
 #[cfg(feature = "client-assertion")]
 use crate::client_assertion::{verify_assertion, AudienceRule, CLIENT_ASSERTION_TYPE};
 use crate::device::{
@@ -41,34 +41,6 @@ use crate::token::{
     IntrospectionResponse, IssuedToken, RefreshTokenRecord, RefreshTokenState, TokenResponse,
     TokenType, TokenTypeHint,
 };
-
-/// RFC 8252 section 7.3 changes only the port of a public client's HTTP loopback-IP
-/// redirect. Both URIs must use the same literal IP, and every byte after the port must
-/// match. In particular, `localhost`, remote hosts, userinfo, fragments, paths and queries
-/// cannot use this exception.
-fn loopback_redirect_matches(registered: &str, requested: &str) -> bool {
-    fn parts(uri: &str) -> Option<(&str, &str)> {
-        let (host, rest) = if let Some(rest) = uri.strip_prefix("http://127.0.0.1:") {
-            ("127.0.0.1", rest)
-        } else {
-            let rest = uri.strip_prefix("http://[::1]:")?;
-            ("[::1]", rest)
-        };
-        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
-        let port = rest.get(..digits)?.parse::<u16>().ok()?;
-        if port == 0 {
-            return None;
-        }
-        let suffix = rest.get(digits..)?;
-        if !(suffix.is_empty() || suffix.starts_with('/') || suffix.starts_with('?'))
-            || suffix.contains('#')
-        {
-            return None;
-        }
-        Some((host, suffix))
-    }
-    matches!((parts(registered), parts(requested)), (Some(a), Some(b)) if a == b)
-}
 
 /// Seconds since the Unix epoch, for the RFC 7519 `exp` / `iat` style claims RFC 7662 reuses.
 /// A pre-epoch instant is not representable in that encoding, so it is reported as absent rather
@@ -508,6 +480,13 @@ pub struct ServerConfig {
     /// collides on. Clamping rather than rejecting keeps a misconfiguration from becoming a
     /// runtime failure at the one moment a user is standing in front of a device.
     pub user_code_length: usize,
+    /// Whether a public client's registered `http://localhost` redirect also matches with any
+    /// port, as its `127.0.0.1` and `[::1]` redirects always do (RFC 8252 section 7.3).
+    ///
+    /// Defaults to `false`. RFC 8252 section 8.3 says NOT RECOMMENDED for `localhost`: the name
+    /// may resolve to a non-loopback interface, or be answered by a firewall. A host whose native
+    /// clients register `localhost` anyway (some CLI tools do) opts in.
+    pub loopback_redirect_localhost: bool,
 }
 
 /// The floor [`ServerConfig::user_code_length`] is clamped up to: the RFC 8628 section 6.1 example
@@ -928,6 +907,47 @@ pub enum AssertionAudience {
     IssuerOnly,
 }
 
+/// Splits an `http://` loopback URI into `(host, port, rest)`, where `rest` starts at the first
+/// `/`, `?` or `#` after the authority. `None` for anything else: another scheme, userinfo, a
+/// host that is not `127.0.0.1` / `[::1]` (or `localhost` when allowed), or a malformed port or 0.
+fn split_loopback(uri: &str, localhost: bool) -> Option<(&str, &str, &str)> {
+    let after = uri.strip_prefix("http://")?;
+    let end = after.find(['/', '?', '#']).unwrap_or(after.len());
+    let (authority, rest) = after.split_at(end);
+    let (host, port) = if authority.starts_with('[') {
+        let close = authority.find(']')? + 1;
+        let (host, tail) = authority.split_at(close);
+        match tail {
+            "" => (host, None),
+            _ => (host, Some(tail.strip_prefix(':')?)),
+        }
+    } else {
+        match authority.split_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (authority, None),
+        }
+    };
+    let loopback = host == "127.0.0.1" || host == "[::1]" || (localhost && host == "localhost");
+    // A present port is 1-5 digits within u16 and not 0 (nothing listens on port 0); a bare
+    // trailing `:` is refused, not read as none.
+    let port_ok = port.map_or(true, |p| {
+        p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u16>().is_ok_and(|n| n != 0)
+    });
+    (loopback && port_ok).then_some((host, port.unwrap_or(""), rest))
+}
+
+/// RFC 8252 section 7.3: `requested` equals `registered` in everything but the port, and both are
+/// loopback `http` URIs. Host and the rest compare as exact strings, as the exact match does.
+fn loopback_match_ignoring_port(registered: &str, requested: &str, localhost: bool) -> bool {
+    match (
+        split_loopback(registered, localhost),
+        split_loopback(requested, localhost),
+    ) {
+        (Some((rh, _, rr)), Some((qh, _, qr))) => rh == qh && rr == qr,
+        _ => false,
+    }
+}
+
 impl ServerConfig {
     /// A config with RFC-shaped defaults; `issuer` and `verification_uri` have no sane default and
     /// are required.
@@ -991,6 +1011,8 @@ impl ServerConfig {
             #[cfg(feature = "client-assertion")]
             assertion_audience: AssertionAudience::Rfc7523,
             user_code_length: MIN_USER_CODE_LENGTH,
+            // OFF. RFC 8252 s8.3: see the field's own docs.
+            loopback_redirect_localhost: false,
         }
     }
 
@@ -4510,12 +4532,21 @@ impl<S: Storage, C: Clock> AuthorizationServer<S, C> {
             Some(requested) => client
                 .redirect_uris
                 .iter()
-                .find(|registered| {
-                    registered.as_str() == requested
-                        || (matches!(&client.auth, ClientAuth::Public)
-                            && loopback_redirect_matches(registered, requested))
+                .find(|registered| registered.as_str() == requested)
+                .cloned()
+                // RFC 8252 section 7.3: a native (public) client's loopback IP redirect matches
+                // with ANY port, because the app binds an ephemeral one. Every other part stays
+                // exact, and the URI kept is the one PRESENTED, so the token endpoint's own exact
+                // comparison then pins the code to that port.
+                .or_else(|| {
+                    let public = matches!(client.auth, crate::client::ClientAuth::Public);
+                    let localhost = self.config.loopback_redirect_localhost;
+                    (public
+                        && client.redirect_uris.iter().any(|registered| {
+                            loopback_match_ignoring_port(registered, requested, localhost)
+                        }))
+                    .then(|| requested.to_string())
                 })
-                .map(|_| requested.to_owned())
                 .ok_or_else(|| {
                     direct(
                         ErrorCode::InvalidRequest,
