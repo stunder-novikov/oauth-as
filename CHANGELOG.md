@@ -12,6 +12,12 @@ whatever version is current at each real crates.io release appear as published o
 
 ## [Unreleased]
 
+### Added
+
+- `AuthorizationServer::authenticate_client_credential` (client authentication alone, with the refusal's
+  verdict) and `AuthorizationServer::check_resource_indicators` (the token endpoint's RFC 8707 checks), for a
+  host that must answer a refused client before refusing the rest of the request.
+
 ## [1.0.1] - 2026-11-02
 
 ### Fixed
