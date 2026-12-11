@@ -942,10 +942,14 @@ fn split_loopback(uri: &str, localhost: bool) -> Option<(&str, &str, &str)> {
         }
     };
     let loopback = host == "127.0.0.1" || host == "[::1]" || (localhost && host == "localhost");
-    // A present port is 1-5 digits within u16 and not 0 (nothing listens on port 0); a bare
-    // trailing `:` is refused, not read as none.
+    // A present port is canonical: digits with no leading zero, within u16 and not 0 (nothing
+    // listens on port 0), so 1-5 digits. `u16` parsing alone takes any number of leading zeros,
+    // and the presented URI is kept and echoed, so `:0000080` would make it arbitrarily long and
+    // give one port many spellings. A bare trailing `:` is refused, not read as none.
     let port_ok = port.map_or(true, |p| {
-        p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u16>().is_ok_and(|n| n != 0)
+        p.bytes().all(|b| b.is_ascii_digit())
+            && !p.starts_with('0')
+            && p.parse::<u16>().is_ok_and(|n| n != 0)
     });
     (loopback && port_ok).then_some((host, port.unwrap_or(""), rest))
 }

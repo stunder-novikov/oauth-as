@@ -79,6 +79,8 @@ async fn a_public_clients_loopback_ip_redirect_takes_any_port_and_keeps_the_pres
     let srv = server(false).await;
     for uri in [
         "http://127.0.0.1:49152/cb",
+        "http://127.0.0.1:65535/cb",
+        "http://127.0.0.1:1/cb",
         "http://127.0.0.1/cb",
         "http://[::1]:61000/cb",
         "http://[::1]/cb",
@@ -94,7 +96,13 @@ async fn a_public_clients_loopback_ip_redirect_takes_any_port_and_keeps_the_pres
 #[tokio::test]
 async fn every_part_but_the_port_stays_exact() {
     let srv = server(true).await;
+    // A port in any form but the canonical one (no leading zero) is refused: the presented URI is
+    // kept and echoed, so leading zeros would make it as long as the request line allows.
+    let zeros = format!("http://127.0.0.1:{}49152/cb", "0".repeat(7000));
     for uri in [
+        "http://127.0.0.1:049152/cb",
+        "http://[::1]:080/cb",
+        zeros.as_str(),
         "http://127.0.0.1:49152/cb/other",
         "http://127.0.0.1:49152/cb?x=1",
         "http://127.0.0.1:49152/CB",
@@ -107,7 +115,7 @@ async fn every_part_but_the_port_stays_exact() {
         "http://[::1]x:80/cb",
         "http://app.example:8080/cb",
     ] {
-        assert_eq!(accepted(&srv, "native", uri).await, None, "{uri}");
+        assert_eq!(accepted(&srv, "native", uri).await, None, "{}", &uri[..uri.len().min(40)]);
     }
 }
 
